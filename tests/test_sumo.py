@@ -14,6 +14,13 @@ BASE = f"https://raw.githubusercontent.com/{sumo.REPOSITORY}/{REVISION}"
 NOW = dt.datetime(2026, 10, 11, 20, tzinfo=dt.UTC)
 
 
+@pytest.fixture(autouse=True)
+def git_lookup(monkeypatch):
+    lookup = Mock(return_value=f"{REVISION}\trefs/heads/main\n")
+    monkeypatch.setattr(sumo.subprocess, "check_output", lookup)
+    return lookup
+
+
 def csv_body(rows):
     output = io.StringIO(newline="")
     writer = csv.writer(output)
@@ -34,9 +41,7 @@ def source_session(files, watermark="2026-10-11T19:00:00Z"):
 
     def get(url, **kwargs):
         response = Mock()
-        if url == f"https://api.github.com/repos/{sumo.REPOSITORY}/commits/main":
-            response.json.return_value = {"sha": REVISION}
-        elif url in routes:
+        if url in routes:
             response.content = routes[url]
             response.text = routes[url].decode()
         else:
@@ -48,7 +53,7 @@ def source_session(files, watermark="2026-10-11T19:00:00Z"):
     return session
 
 
-def test_preserves_history_and_counts_pacific_days_with_spam(monkeypatch):
+def test_preserves_history_and_counts_pacific_days_with_spam(monkeypatch, git_lookup):
     day = dt.date(2026, 10, 10)
     monkeypatch.setattr(sumo, "START_DATE", day - dt.timedelta(days=1))
     session = source_session(
@@ -73,7 +78,8 @@ def test_preserves_history_and_counts_pacific_days_with_spam(monkeypatch):
     assert provenance["timezone"] == "America/Los_Angeles"
     assert len(provenance["files"]) == 2
     assert all(len(f["sha256"]) == 64 for f in provenance["files"].values())
-    assert all(REVISION in call.args[0] for call in session.get.call_args_list[1:])
+    git_lookup.assert_called_once()
+    assert all(call.args[0].startswith(f"{BASE}/") for call in session.get.call_args_list)
 
 
 @pytest.mark.parametrize(
@@ -155,13 +161,25 @@ def test_bad_source_never_mutates_history(monkeypatch, problem):
     assert provenance == {}
 
 
-def test_completed_history_does_not_need_network(monkeypatch):
+def test_completed_history_does_not_need_network(monkeypatch, git_lookup):
     day = dt.date(2026, 10, 10)
     monkeypatch.setattr(sumo, "START_DATE", day)
     session = Mock()
     assert sumo.collect({day.isoformat(): 12}, day, session=session, now=NOW) == {
         day.isoformat(): 12
     }
+    git_lookup.assert_not_called()
+    session.get.assert_not_called()
+
+
+@pytest.mark.parametrize("output", [f"{REVISION}\trefs/heads/other\n", "main\trefs/heads/main\n"])
+def test_invalid_source_revision_stops_before_downloading(monkeypatch, git_lookup, output):
+    day = dt.date(2026, 10, 10)
+    monkeypatch.setattr(sumo, "START_DATE", day)
+    git_lookup.return_value = output
+    session = Mock()
+    with pytest.raises(ValueError, match="Invalid AAQ source revision"):
+        sumo.collect({}, day, session=session, now=NOW)
     session.get.assert_not_called()
 
 
