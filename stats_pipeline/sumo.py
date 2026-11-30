@@ -11,7 +11,6 @@ import io
 import logging
 import os
 import re
-import subprocess
 from zoneinfo import ZoneInfo
 
 from .common import dates, http_session, record_failure
@@ -50,36 +49,26 @@ def question_rows(body, day):
         yield int(row["id"]), created
 
 
-def _source_revision():
-    remote = f"https://github.com/{REPOSITORY}.git"
-    ref = "refs/heads/main"
-    # Read the public ref without forwarding credentials from actions/checkout.
-    output = subprocess.check_output(
-        [
-            "git", "-c", f"http.{remote}.extraHeader=", "-c", "credential.helper=",
-            "ls-remote", "--exit-code", remote, ref,
-        ],
-        text=True,
-        timeout=60,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-    )
-    revision, _, resolved_ref = output.rstrip("\n").partition("\t")
-    if resolved_ref != ref or not re.fullmatch(r"[0-9a-f]{40}", revision):
-        raise ValueError("Invalid AAQ source revision")
-    return revision
-
-
 def collect(counts, through, *, session=None, now=None, source_info=None, on_error=None):
     """Fill complete Pacific days, isolating failures to their source UTC files."""
     through = min(through, latest_complete_day(now))
     missing = [day for day in dates(START_DATE, through) if day.isoformat() not in counts]
     if not missing:
         return counts.copy()
-    revision = _source_revision()
-    base = f"https://raw.githubusercontent.com/{REPOSITORY}/{revision}"
     owned_session = session is None
     session = session or http_session()
     try:
+        token = os.getenv("GITHUB_TOKEN")
+        response = session.get(
+            f"https://api.github.com/repos/{REPOSITORY}/commits/main",
+            headers={"Authorization": f"Bearer {token}"} if token else {},
+            timeout=60,
+        )
+        response.raise_for_status()
+        revision = response.json()["sha"]
+        if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+            raise ValueError("Invalid AAQ source revision")
+        base = f"https://raw.githubusercontent.com/{REPOSITORY}/{revision}"
         response = session.get(f"{base}/.refresh-hwm", timeout=60)
         response.raise_for_status()
         watermark = parse_timestamp(response.text.strip())
