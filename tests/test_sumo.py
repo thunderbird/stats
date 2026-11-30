@@ -51,6 +51,7 @@ def source_session(files, watermark="2026-10-11T19:00:00Z"):
 def test_preserves_history_and_counts_pacific_days_with_spam(monkeypatch):
     day = dt.date(2026, 10, 10)
     monkeypatch.setattr(sumo, "START_DATE", day - dt.timedelta(days=1))
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
     session = source_session(
         {
             day: csv_body(
@@ -73,7 +74,9 @@ def test_preserves_history_and_counts_pacific_days_with_spam(monkeypatch):
     assert provenance["timezone"] == "America/Los_Angeles"
     assert len(provenance["files"]) == 2
     assert all(len(f["sha256"]) == 64 for f in provenance["files"].values())
-    assert all(REVISION in call.args[0] for call in session.get.call_args_list[1:])
+    lookup, *downloads = session.get.call_args_list
+    assert lookup.kwargs["headers"] == {"Authorization": "Bearer test-token"}
+    assert all(call.args[0].startswith(f"{BASE}/") and "headers" not in call.kwargs for call in downloads)
 
 
 @pytest.mark.parametrize(

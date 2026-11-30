@@ -9,6 +9,7 @@ import datetime as dt
 import hashlib
 import io
 import logging
+import os
 import re
 from zoneinfo import ZoneInfo
 
@@ -57,8 +58,11 @@ def collect(counts, through, *, session=None, now=None, source_info=None, on_err
     owned_session = session is None
     session = session or http_session()
     try:
+        token = os.getenv("GITHUB_TOKEN")
         response = session.get(
-            f"https://api.github.com/repos/{REPOSITORY}/commits/main", timeout=60
+            f"https://api.github.com/repos/{REPOSITORY}/commits/main",
+            headers={"Authorization": f"Bearer {token}"} if token else {},
+            timeout=60,
         )
         response.raise_for_status()
         revision = response.json()["sha"]
