@@ -1,4 +1,4 @@
-"""The producer and ATN consumer share the same row acceptance rules."""
+"""Validate and serialize the ATN aggregation files."""
 
 import csv
 import io
@@ -36,30 +36,3 @@ def tsv(rows):
         out, delimiter="\t", quoting=csv.QUOTE_NONE, escapechar="!", lineterminator="\r\n"
     ).writerows(rows)
     return out.getvalue().encode()
-
-
-def clean_artifact(body, day, columns):
-    # Split only physical LF records. Unicode separators inside a field must
-    # invalidate that row, not manufacture extra records. Never decode with
-    # replacement: a broken UTF-8 row is discarded as a whole.
-    rows = []
-    rejected = 0
-    for line in body.split(b"\n"):
-        if not line:
-            continue
-        try:
-            row = line.removesuffix(b"\r").decode("utf-8").split("\t")
-        except UnicodeDecodeError:
-            rejected += 1
-            continue
-        if valid_row(row, day, columns):
-            rows.append(row)
-        else:
-            rejected += 1
-    if rejected:
-        logging.warning("Discarded %s malformed artifact rows for %s", rejected, day)
-    if not rows:
-        raise ValueError(f"No usable artifact rows for {day} ({columns} columns)")
-    # These fields are already escaped by the legacy-compatible producer.
-    # Re-running csv.writer would double-escape literal exclamation marks.
-    return b"".join(("\t".join(row) + "\r\n").encode() for row in rows)

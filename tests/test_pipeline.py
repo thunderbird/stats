@@ -7,7 +7,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from stats_pipeline.athena import Athena
-from stats_pipeline.atn import verify_artifacts
+from stats_pipeline.artifacts import clean_rows, tsv
 from stats_pipeline.cloudfront import THEME, adi_record, source_manifest
 from stats_pipeline.common import digest
 from stats_pipeline.config import Config
@@ -156,20 +156,23 @@ def test_build_rejects_missing_chart_data(tmp_path):
         build(website, data, tmp_path/'dist', {'run_id': 'r', 'files': {}}, 'revision')
 
 
-def test_atn_checks_all_five_files_before_import():
-    s3 = MemoryS3()
-    day, revision = '2026-10-10', 'run'
-    manifest = {'day': day, 'revision': revision, 'artifacts': {}}
-    for group in ['app', 'locale', 'os', 'status', 'version']:
-        row = f'{day}\taddon\tapp\t140.0\t1\t\r\n' if group == 'app' else f'{day}\taddon\tdata\t1\t\r\n'
-        body = row.encode()
-        key = f'prod/atn/artifacts/{day}/{revision}/{group}'
-        s3.data[key] = body
-        manifest['artifacts'][group] = {'key': key, 'size': len(body), 'sha256': digest(body)}
-    assert len(verify_artifacts(s3, 'bucket', manifest)) == 5
-    s3.data[manifest['artifacts']['os']['key']] = b'wrong'
-    with pytest.raises(ValueError, match='checksum'):
-        verify_artifacts(s3, 'bucket', manifest)
+@pytest.mark.parametrize(
+    "bad",
+    [
+        ["wrong-day", "addon", "value", "1", ""],
+        ["2026-10-10", "addon", "extra\tfield", "1", ""],
+        ["2026-10-10", "addon", "new\nline", "1", ""],
+        ["2026-10-10", "addon", "new\u2028line", "1", ""],
+        ["2026-10-10", "addon", "value", "-1", ""],
+        ["2026-10-10", "addon", "value", "NaN", ""],
+        ["2026-10-10", "addon"],
+    ],
+)
+def test_atn_producer_preserves_valid_rows_and_escapes_literal_exclamation_marks(bad, caplog):
+    day = "2026-10-10"
+    valid = [day, "addon!@example", "value", "10", ""]
+    assert tsv(clean_rows([valid, bad], day, 5)) == b"2026-10-10\taddon!!@example\tvalue\t10\t\r\n"
+    assert "Discarded 1 malformed" in caplog.text
 
 
 def test_incomplete_day_is_rejected_before_athena():
