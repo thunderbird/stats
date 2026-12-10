@@ -9,6 +9,9 @@ jobs, old hosting and baseline backups are retained for rollback.
 The executable implementation and recovery commands are documented in
 [OPERATIONS.md](OPERATIONS.md).
 
+The EC2 consumer described below was the original deployment. Current ATN
+handoff ownership and operations are documented in [OPERATIONS.md](OPERATIONS.md#atn-handoff).
+
 ## Cutover evidence and remaining follow-up
 
 - Live GitHub runs verified AWS OIDC, Athena in both regions, Glean access,

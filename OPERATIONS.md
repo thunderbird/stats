@@ -175,105 +175,17 @@ files come from the selected website branch; generated and historical metric
 files come from the chosen snapshot. A site rollback does not reset processing
 checkpoints or silently send historical ATN imports.
 
-## ATN consumer
+## ATN handoff
 
-The `atn-admincron` instance (`i-07abb0f0d4145adae`, `172.31.45.221`) consumes
-handoffs locally. Its existing instance profile reads S3. No GitHub job has SSH,
-SSM execution, or inbound access to the instance.
+The stats pipeline publishes five daily aggregation files and a checksummed
+ready manifest in `prod/atn/`. The `addons-server` production stack consumes
+the handoff, imports its database rows, indexes them and calculates ATN rollups.
+See the [ATN stats import runbook](https://github.com/thunderbird/addons-server/blob/master/infra/pulumi/README.md#addon-statistics)
+for schedules, checkpoints and recovery. Dashboard publication uses the
+validated website snapshot and proceeds independently of the ATN importer.
 
-The Python 3 consumer runs in its own container; it uses the existing
-`addons-server` container for Django/database/search operations. Installation
-files are `deploy/atn.Dockerfile`, `deploy/stats-atn.service`,
-`deploy/stats-atn.timer`, and the `stats-atn-catalog.service`/`.timer` units.
-The host keeps acknowledgements in
-`/home/centos/stats-state/completed.json` and polls every five minutes.
-
-Before importing each date, it validates checksums and dates for all five files.
-Malformed TSV rows are skipped with a warning, using the same acceptance rules
-as the producer. An empty file or checksum mismatch rejects that date; later
-dates still run. Files
-are supplied through the existing import command's **file mode**, rather than
-overwriting mutable legacy S3 paths between verification and import. Import is
-wrapped in an InnoDB transaction. Database import, indexing and per-date totals
-are checkpointed separately in `progress`, and a finished date moves to
-`completed`. An indexing failure retries indexing without reimporting the
-database or blocking per-date totals and later imports. Cleanup failures do not
-invalidate a committed import. Both phases run synchronously and report errors.
-
-`average_pending` is persisted as soon as a database import succeeds. The
-average retries even if no new imports arrive. It waits only for database
-imports in the legacy query's current twelve-completed-day window (starting no
-earlier than the October 11 ownership boundary), not for indexing or catalog
-jobs. Older failed dates do not hold back the current average.
-
-Catalog totals have their own local timer at **00:40 UTC**, preserving the old
-schedule. This records the seven yesterday-only counts even when log imports,
-search indexing or telemetry fail. The service uses a separate database lock
-and writes/verifies all 17 catalog totals, attempting later totals after one
-fails. Successful point-in-time readings are retained on retries; only missing
-totals are calculated again. Each activation makes up to six attempts, five
-minutes apart, within a total thirty-minute command timeout. All attempts use
-the original target date, including retries across midnight. A failed activation
-does not impose a systemd start limit on the following day's timer. If midnight
-passes before the target date's point-in-time counts can be recorded, the run
-fails explicitly rather than silently omitting those counts. Per-date update-ping totals
-stay with the consumer. Catalog counts are
-point-in-time measurements: after a missed day they cannot be reconstructed
-accurately from today's catalog. `Persistent=true` catches a missed activation
-on restart, but it cannot recreate multiple missed historical observations.
-The units support the host's systemd 219. The catalog service uses a 30-minute
-command timeout and the host's existing UTC timezone. Both units remove only
-their own helper container on exit, so a timeout cannot leave its Docker name
-occupied and prevent the next poll. The running `addons-server` is unaffected.
-
-Repeating an interrupted date replaces its rows rather than adding counts.
-A correction that would remove an existing add-on aborts and rolls back: search
-documents for removed add-ons need explicit reconciliation. This is safer than
-silently leaving stale search documents. The currently active import supports
-late-log additions automatically.
-
-The timer's `--first-day` is **2026-10-11**, the first date the new producer owns.
-October 10 was imported once during end-to-end validation. Earlier dates
-were already imported by control and are deliberately skipped. Set it to the
-agreed cutover date, never to an arbitrary historical starting point.
-
-For an intentional ATN correction before that date, review the pending manifest
-set with a manual `--dry-run` and an explicitly chosen earlier `--first-day`.
-Use the same acknowledgement directory; keep the timer's normal boundary.
-
-To update the consumer, build its pinned image on the operator host and copy it
-over the existing SSH connection. This does not give GitHub access to ATN:
-
-```bash
-git archive HEAD | docker build -f deploy/atn.Dockerfile -t thunderbird-stats-atn:current -
-docker save thunderbird-stats-atn:current | gzip > stats-atn-image.tar.gz
-scp stats-atn-image.tar.gz centos@172.31.45.221:/home/centos/
-ssh centos@172.31.45.221 'sudo docker load -i /home/centos/stats-atn-image.tar.gz'
-```
-
-Build from committed source so local data, scratch files and credentials cannot
-enter the image. Wait for an active import to finish before restarting the service. The
-unit disables SELinux labeling for the consumer to access this host's existing
-Docker socket; it does not alter the running `addons-server` container.
-
-The migration also widened ATN's `global_stats.count` from unsigned 32-bit to
-unsigned 64-bit. Its cumulative download count exceeded 4,294,967,295 and the
-old asynchronous job swallowed the resulting database error. The operator SQL
-is retained in `deploy/atn-global-counts.sql`; a backup and full before/after
-comparison confirmed that all 122,826 existing rows survived unchanged. Older
-values already capped by the legacy column were not reconstructed.
-
-```bash
-sudo systemctl status stats-atn.timer stats-atn.service
-sudo journalctl -u stats-atn.service --since today
-sudo systemctl status stats-atn-catalog.timer stats-atn-catalog.service
-sudo journalctl -u stats-atn-catalog.service --since today
-```
-
-Do not run control's importer and this consumer concurrently. Preserve all
-unrelated ATN cron entries. The old 00:20 average job is replaced by the
-import-dependent average; the old 00:40 totals job is replaced by the independent
-catalog timer. Keep those two old cron entries disabled.
+The historical 64-bit column migration remains in
+`deploy/atn-global-counts.sql`. It was applied when the stats pipeline launched.
 
 ## Provisioning and credentials
 
@@ -338,9 +250,9 @@ days to advance. Neither case replaces a missing observation with zero.
 
 Before cutover, retain control's original crontab and complete dataset backup,
 ATN's original crontab, and each hostname's original Cloudflare DNS record.
-To roll back processing, disable the Actions schedule and ATN timer first,
-wait for active work to stop, restore the legacy schedules, then restore DNS
-only if reverting hosting too. Never allow two producers/importers to run.
+To roll back processing, disable the Actions schedule and coordinate pausing
+the `addons-server` import before restoring the legacy schedules. Wait for
+active imports to finish. Restore DNS only if reverting hosting too.
 Leave old web hosts/data available until daily and weekly cycles are verified.
 
 For a later rollback, first restore the latest validated S3 JSON snapshot to
